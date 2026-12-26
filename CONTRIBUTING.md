@@ -96,9 +96,11 @@ xshell/
 
 ## Testing
 
-xshell does not yet have an automated test suite. Contributions to set one up — Vitest for the React side, `cargo test` for Rust — are very welcome.
+Run `npm test` (Vitest, `src/`) and `cargo test` (from `src-tauri/`). Bug fixes should come with a test that fails without the fix.
 
-In the meantime, please manually test your changes against a **packaged build**, not just `tauri dev`. Packaging often reveals issues that don't show up in dev mode.
+xshell hosts plain shells and several agent CLIs, so check terminal changes in PowerShell, bash and more than one agent. `npm run test:dev` runs a separate "xshell-test" app that can sit next to an installed xshell.
+
+Please also manually test your changes against a **packaged build**, not just `tauri dev`. Packaging often reveals issues that don't show up in dev mode.
 
 Manual checklist:
 

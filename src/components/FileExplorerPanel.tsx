@@ -4,6 +4,7 @@ import { ChevronRight, RefreshCw, Folder, ArrowUp, Search, X as XIcon, FolderOpe
 import type { DirItem } from "../types";
 import { AgentIcon, type AgentId } from "../agents";
 import { fileIconUrl, folderIconUrl } from "../lib/fileIcons";
+import { startPathDrag } from "../lib/pathDrag";
 
 // Agent config folders get their brand icon instead of a generic folder — a little flourish
 // so `.claude` / `.codex` / `.cursor` / `.opencode` / `.agents` (Antigravity) are recognizable
@@ -14,14 +15,6 @@ function agentForDir(item: DirItem): AgentId | null { return item.is_dir ? (AGEN
 // Hover-tooltip delay for tree rows — they shouldn't pop the instant the cursor crosses a
 // row (that's noisy when scanning a folder). Header action buttons keep an instant tooltip.
 const TOOLTIP_DELAY_MS = 1000;
-
-// Dnd mime carrying an item's absolute path. The terminal body listens for a drop of this
-// type and writes the path into the active PTY — see TerminalTab's onDrop handler.
-export const DRAG_PATH_MIME = "application/x-xshell-path";
-
-// Wrap paths containing whitespace in double quotes so they survive being typed at a shell
-// prompt (Windows paths routinely have spaces). A trailing space lets the user keep typing.
-function pathForTerminal(p: string): string { return /\s/.test(p) ? `"${p}" ` : `${p} `; }
 
 function baseName(p: string): string {
   const t = p.replace(/[\\/]+$/, "");
@@ -67,18 +60,12 @@ function FileRow({ item, depth, expanded, active, subtitle, onActivate, onContex
   const agent = agentForDir(item);
   const iconUrl = agent ? "" : item.is_dir ? folderIconUrl(item.name, !!expanded) : fileIconUrl(item.name);
   const tip = item.is_dir ? item.path : `${item.path} — click to reveal · drag to terminal`;
-  const onDragStart = (e: React.DragEvent) => {
-    e.dataTransfer.setData(DRAG_PATH_MIME, item.path);
-    e.dataTransfer.setData("text/plain", item.path);
-    e.dataTransfer.effectAllowed = "copy";
-  };
   return (
     <div
       className={`file-row ${active ? "file-row-active" : ""}`}
       style={{ paddingLeft: 6 + depth * 12 }}
-      draggable
       onClick={onActivate}
-      onDragStart={onDragStart}
+      onPointerDown={(e) => startPathDrag(e.nativeEvent, item.path)}
       onContextMenu={(e) => { e.preventDefault(); e.stopPropagation(); onContext(e.clientX, e.clientY, item); }}
       onMouseEnter={(e) => showTt(tip, e.currentTarget)}
       onMouseLeave={hideTt}
@@ -153,7 +140,7 @@ function Node({ item, depth, tick, activePath, onReveal, onContext, showTt, hide
 
 interface PanelProps {
   rootPath: string;
-  terminalId: string;
+  onInsertPath: (path: string) => void;
   visible: boolean;
   showTt: (text: string, el: HTMLElement) => void;
   hideTt: () => void;
@@ -162,7 +149,7 @@ interface PanelProps {
 // Inner content of the file-explorer side panel — header (current dir + up/search/refresh) and
 // a scrollable area showing either the lazy tree or flat search results. TerminalTab wraps this
 // in the shared `.terminal-side-panel` + splitter, mirroring how the git panel is hosted.
-export function FileExplorerPanel({ rootPath, terminalId, visible, showTt, hideTt }: PanelProps) {
+export function FileExplorerPanel({ rootPath, onInsertPath, visible, showTt, hideTt }: PanelProps) {
   // The browsable root. Starts at the terminal's cwd but the up-button can climb past it.
   const [cwd, setCwd] = useState(rootPath);
   const [roots, setRoots] = useState<DirItem[] | null>(null);
@@ -230,7 +217,6 @@ export function FileExplorerPanel({ rootPath, terminalId, visible, showTt, hideT
   }, [ctx, searchOpen]);
 
   const reveal = useCallback((path: string) => { invoke("reveal_in_explorer", { path }).catch(() => {}); }, []);
-  const writePath = useCallback((path: string) => { invoke("write_terminal", { id: terminalId, data: pathForTerminal(path) }).catch(() => {}); }, [terminalId]);
   const openContext = useCallback((x: number, y: number, item: DirItem) => setCtx({ x, y, item }), []);
 
   // Tooltip with a hover delay (tree/search rows). The timer is cleared on leave so it never
@@ -290,7 +276,7 @@ export function FileExplorerPanel({ rootPath, terminalId, visible, showTt, hideT
           <div className="file-ctx-backdrop" onClick={() => setCtx(null)} onContextMenu={(e) => { e.preventDefault(); setCtx(null); }} />
           <div className="file-ctx-menu" style={{ left: Math.min(ctx.x, window.innerWidth - 220), top: Math.min(ctx.y, window.innerHeight - 80) }}>
             <button className="file-ctx-item" onClick={() => { reveal(ctx.item.path); setCtx(null); }}><FolderOpen size={13} /><span>Reveal in folder</span></button>
-            <button className="file-ctx-item" onClick={() => { writePath(ctx.item.path); setCtx(null); }}><TerminalIcon size={13} /><span>Write path to terminal</span></button>
+            <button className="file-ctx-item" onClick={() => { onInsertPath(ctx.item.path); setCtx(null); }}><TerminalIcon size={13} /><span>Write path to terminal</span></button>
           </div>
         </>
       )}

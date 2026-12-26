@@ -13,6 +13,13 @@ import { useDragReorder } from "../hooks/useDragReorder";
 import { QuickActionsDialog } from "./QuickActionsDialog";
 import { ClaudeChatIcon } from "./ClaudeChatIcon";
 import { useProjectImage } from "../hooks/useProjectImage";
+import { groupStatus, type TabStatus } from "../lib/tabStatus";
+
+const STATUS_LABEL: Record<TabStatus, string> = { working: "Working", waiting: "Needs your attention", done: "Finished" };
+
+function StatusDot({ status }: { status?: TabStatus }) {
+  return status ? <span className={`tab-status tab-status-${status}`} role="status" aria-label={STATUS_LABEL[status]} title={STATUS_LABEL[status]} /> : null;
+}
 
 function tabInitials(name: string): string {
   const parts = name.replace(/[^a-zA-Z0-9\s\-_.]/g, "").split(/[\s\-_.]+/).filter(Boolean);
@@ -35,6 +42,7 @@ function TabProjectIcon({ iconValue, color, name, linked }: { iconValue?: string
 export type TabBarEntry = { kind: "tab"; id: string; tab: Tab } | { kind: "group"; id: string; group: Group };
 
 interface TabBarProps {
+  tabStatus: Record<string, TabStatus>;
   tabs: Tab[];
   entries: TabBarEntry[];
   closingTabIds: Set<string>;
@@ -202,7 +210,7 @@ function TabTooltip({ text, rect }: { text: string; rect: DOMRect }) {
   return <div className="tab-tooltip" ref={ref} style={style}>{text}</div>;
 }
 
-export function TabBar({ tabs, entries, closingTabIds, activeTabId, selectedProject, hoveredProjectPath, linkedProjectPath, activeTabProject, openSessionIds, projectIcons, pinnedProjects, sidebarCollapsed, defaultShell, installedAgents, updateAvailable, onExpandSidebar, onSelectTab, onCloseTab, onReorderTabs, onNewChat, onNewChatInActive, onNewShellInContext, onOpenSession, onNewShell, onRenameGroup, onGoHome, onOpenSettings, onToggleSidebar }: TabBarProps) {
+export function TabBar({ tabStatus, tabs, entries, closingTabIds, activeTabId, selectedProject, hoveredProjectPath, linkedProjectPath, activeTabProject, openSessionIds, projectIcons, pinnedProjects, sidebarCollapsed, defaultShell, installedAgents, updateAvailable, onExpandSidebar, onSelectTab, onCloseTab, onReorderTabs, onNewChat, onNewChatInActive, onNewShellInContext, onOpenSession, onNewShell, onRenameGroup, onGoHome, onOpenSettings, onToggleSidebar }: TabBarProps) {
   const appWindow = getCurrentWindow();
   const highlightPath = hoveredProjectPath || linkedProjectPath || selectedProject?.path || null;
   const [dropdown, setDropdown] = useState<{ rect: DOMRect; el: HTMLElement } | null>(null);
@@ -342,6 +350,7 @@ export function TabBar({ tabs, entries, closingTabIds, activeTabId, selectedProj
                     )}
                     <span className="tab-item-project">{leafCount} panes</span>
                   </div>
+                  <StatusDot status={groupStatus(collectLeafIds(g.layout).map(id => tabStatus[id]))} />
                   <div className="tab-item-close" onClick={(e) => { e.stopPropagation(); onCloseTab(g.id); }}>
                     <X size={11} />
                   </div>
@@ -371,6 +380,7 @@ export function TabBar({ tabs, entries, closingTabIds, activeTabId, selectedProj
                   <span className="tab-item-title truncate">{displayTitle}</span>
                   {displaySubtitle && <span className="tab-item-project">{displaySubtitle}</span>}
                 </div>
+                <StatusDot status={tabStatus[tab.id]} />
                 <div className="tab-item-close" onClick={(e) => { e.stopPropagation(); onCloseTab(tab.id); }}>
                   <X size={11} />
                 </div>
