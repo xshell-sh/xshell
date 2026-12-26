@@ -10,6 +10,8 @@ use std::time::{Duration, SystemTime};
 use tauri::ipc::{Channel, Response};
 use tauri::State;
 
+mod live;
+
 // ── Types ──────────────────────────────────────────────────────────────
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -71,6 +73,7 @@ pub struct SessionInfo {
 struct TerminalHandle {
     writer: Box<dyn Write + Send>,
     master: Box<dyn portable_pty::MasterPty + Send>,
+    pid: Option<u32>,
 }
 
 pub struct AppState {
@@ -81,6 +84,67 @@ pub struct AppState {
 
 fn get_claude_projects_dir() -> Option<PathBuf> {
     dirs::home_dir().map(|h| h.join(".claude").join("projects"))
+}
+
+fn cwd_of(line: &str) -> Option<String> {
+    serde_json::from_str::<serde_json::Value>(line).ok()?.get("cwd")?.as_str().map(str::to_string)
+}
+
+// The last 64 KB of a file, for reading recent lines without parsing a whole transcript.
+fn read_tail(path: &std::path::Path) -> Option<String> {
+    use std::io::{Seek, SeekFrom};
+    let mut file = fs::File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    file.seek(SeekFrom::Start(len.saturating_sub(64 * 1024))).ok()?;
+    let mut buf = Vec::new();
+    file.read_to_end(&mut buf).ok()?;
+    Some(String::from_utf8_lossy(&buf).into_owned())
+}
+
+// The folder a `~/.claude/projects/<dir>` directory belongs to, read from its transcripts.
+// A transcript also records other folders (a `cd` in a tool call, or where the session lived
+// before /cd), so prefer the cwd that encodes to the directory's own name.
+fn project_cwd(project_dir: &std::path::Path) -> Option<String> {
+    let dir_name = project_dir.file_name()?.to_string_lossy().to_string();
+    let transcripts: Vec<PathBuf> = fs::read_dir(project_dir).ok()?.flatten().map(|e| e.path())
+        .filter(|p| p.extension().map_or(false, |ext| ext == "jsonl")).collect();
+    let mut fallback = None;
+    for p in &transcripts {
+        let Ok(file) = fs::File::open(p) else { continue };
+        for cwd in BufReader::new(file).lines().take(30).flatten().filter_map(|l| cwd_of(&l)) {
+            if encode_project_name(&cwd) == dir_name { return Some(cwd); }
+            fallback.get_or_insert(cwd);
+        }
+    }
+    transcripts.iter().filter_map(|p| read_tail(p))
+        .find_map(|tail| tail.lines().rev().filter_map(cwd_of).find(|c| encode_project_name(c) == dir_name))
+        .or(fallback)
+}
+
+fn folder_name(path: &str) -> String {
+    std::path::Path::new(path).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()
+}
+
+// The text of a prompt the user typed, or None for tool results and other `user` lines.
+// Some("") = a prompt without text (e.g. only an image).
+fn user_prompt_text(json: &serde_json::Value) -> Option<String> {
+    let flag = |k: &str| json.get(k).and_then(|v| v.as_bool()).unwrap_or(false);
+    if flag("isMeta") || flag("isCompactSummary") { return None; }
+    let text = user_text(json)?;
+    let generated = ["<local-command-", "<task-notification>", "<system-reminder>"];
+    if generated.iter().any(|tag| text.trim_start().starts_with(tag)) { return None; }
+    Some(text)
+}
+
+fn user_text(json: &serde_json::Value) -> Option<String> {
+    let content = json.get("message").and_then(|m| m.get("content")).or_else(|| json.get("content"))?;
+    if let Some(s) = content.as_str() { return (!s.is_empty()).then(|| s.to_string()); }
+    let arr = content.as_array()?;
+    let kind = |item: &serde_json::Value| item.get("type").and_then(|t| t.as_str()).map(str::to_string);
+    if arr.iter().any(|i| kind(i).as_deref() == Some("tool_result")) { return None; }
+    let has_content = arr.iter().any(|i| matches!(kind(i).as_deref(), Some("text") | Some("image")) || kind(i).is_none() && i.get("text").is_some());
+    if !has_content { return None; }
+    Some(arr.iter().find_map(|i| i.get("text").and_then(|t| t.as_str())).unwrap_or_default().to_string())
 }
 
 // Mirror Claude Code's encoding of a project path into the directory name under
@@ -248,41 +312,11 @@ fn parse_session(path: &std::path::Path, project_name: &str, project_path: &str)
                 if let Some(t) = json.get("agentName").and_then(|t| t.as_str()) { agent_name = t.to_string(); }
             }
             Some("human") | Some("user") => {
-                // Both real user prompts AND tool-result responses arrive as `type: "user"`.
-                // Tool results are NOT something the user typed — Claude requested a tool,
-                // the runtime sent back the result as a `user`-role turn with content like
-                // `[{ "type": "tool_result", ... }]`. Counting those as messages overstates
-                // the actual conversation length by 2-3×.
-                let content_node = json.get("message").and_then(|m| m.get("content")).or_else(|| json.get("content"));
-                let mut is_real_prompt = false;
-                let mut prompt_text: Option<String> = None;
-                if let Some(content) = content_node {
-                    if let Some(s) = content.as_str() {
-                        is_real_prompt = !s.is_empty();
-                        prompt_text = Some(s.chars().take(120).collect());
-                    } else if let Some(arr) = content.as_array() {
-                        // Real prompt = at least one text/image part AND no tool_result parts.
-                        let has_tool_result = arr.iter().any(|item| item.get("type").and_then(|t| t.as_str()) == Some("tool_result"));
-                        let has_text_or_image = arr.iter().any(|item| {
-                            let ty = item.get("type").and_then(|t| t.as_str());
-                            ty == Some("text") || ty == Some("image") || ty.is_none() && item.get("text").is_some()
-                        });
-                        is_real_prompt = !has_tool_result && has_text_or_image;
-                        if is_real_prompt {
-                            for item in arr {
-                                if let Some(text) = item.get("text").and_then(|t| t.as_str()) {
-                                    prompt_text = Some(text.chars().take(120).collect());
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                }
-                if is_real_prompt {
+                // Tool results also arrive as `type: "user"`; counting them would overstate the
+                // conversation length by 2-3x.
+                if let Some(text) = user_prompt_text(&json) {
                     message_count += 1;
-                    if first_human_message.is_empty() {
-                        if let Some(t) = prompt_text { first_human_message = t; }
-                    }
+                    if first_human_message.is_empty() { first_human_message = text.chars().take(120).collect(); }
                 }
             }
             Some("assistant") => {
@@ -578,9 +612,7 @@ fn list_claude_projects() -> Vec<ProjectInfo> {
         let encoded_name = entry.file_name().to_string_lossy().to_string();
         let project_dir = entry.path();
 
-        // Count JSONL files and find cwd from the first one
         let mut session_count = 0usize;
-        let mut cwd = String::new();
         let mut latest_modified: Option<SystemTime> = None;
 
         for jsonl_entry in fs::read_dir(&project_dir).ok().into_iter().flatten().flatten() {
@@ -595,23 +627,10 @@ fn list_claude_projects() -> Vec<ProjectInfo> {
                     }
                 }
             }
-
-            if cwd.is_empty() {
-                if let Ok(file) = fs::File::open(&p) {
-                    for line in BufReader::new(file).lines().take(30).flatten() {
-                        if let Ok(json) = serde_json::from_str::<serde_json::Value>(&line) {
-                            if let Some(c) = json.get("cwd").and_then(|c| c.as_str()) {
-                                cwd = c.to_string();
-                                break;
-                            }
-                        }
-                    }
-                }
-            }
         }
 
         if session_count == 0 { continue; }
-        if cwd.is_empty() { continue; }
+        let Some(cwd) = project_cwd(&project_dir) else { continue };
 
         let name = std::path::Path::new(&cwd).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| encoded_name.clone());
         let last_active = latest_modified.map(system_time_to_iso).unwrap_or_default();
@@ -631,25 +650,8 @@ fn get_sessions(encoded_name: String) -> Vec<SessionInfo> {
     // Codex-only (no such directory) — that must not short-circuit the Codex pass below.
     if let Some(project_dir) = get_claude_projects_dir().map(|d| d.join(&encoded_name)) {
         if project_dir.exists() {
-            // Get project path from first JSONL
-            let mut project_path = String::new();
-            let mut project_name = String::new();
-            for e in fs::read_dir(&project_dir).ok().into_iter().flatten().flatten() {
-                let p = e.path();
-                if p.extension().map_or(true, |ext| ext != "jsonl") { continue; }
-                if let Ok(file) = fs::File::open(&p) {
-                    for line in BufReader::new(file).lines().take(30).flatten() {
-                        if let Ok(json) = serde_json::from_str::<serde_json::Value>(&line) {
-                            if let Some(c) = json.get("cwd").and_then(|c| c.as_str()) {
-                                project_path = c.to_string();
-                                project_name = std::path::Path::new(c).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-                                break;
-                            }
-                        }
-                    }
-                }
-                if !project_path.is_empty() { break; }
-            }
+            let project_path = project_cwd(&project_dir).unwrap_or_default();
+            let project_name = folder_name(&project_path);
 
             sessions.extend(fs::read_dir(&project_dir).ok().into_iter().flatten().flatten().filter_map(|e| {
                 let p = e.path();
@@ -697,28 +699,8 @@ fn get_all_recent_sessions(limit: usize) -> Vec<SessionInfo> {
         if !entry.file_type().map_or(false, |ft| ft.is_dir()) { continue; }
 
         let project_dir = entry.path();
-        let mut project_path = String::new();
-        let mut project_name = String::new();
-
-        // Get project info from first JSONL
-        for jsonl in fs::read_dir(&project_dir).ok().into_iter().flatten().flatten() {
-            let p = jsonl.path();
-            if p.extension().map_or(true, |ext| ext != "jsonl") { continue; }
-            if let Ok(file) = fs::File::open(&p) {
-                for line in BufReader::new(file).lines().take(30).flatten() {
-                    if let Ok(json) = serde_json::from_str::<serde_json::Value>(&line) {
-                        if let Some(c) = json.get("cwd").and_then(|c| c.as_str()) {
-                            project_path = c.to_string();
-                            project_name = std::path::Path::new(c).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-                            break;
-                        }
-                    }
-                }
-            }
-            if !project_path.is_empty() { break; }
-        }
-
-        if project_path.is_empty() { continue; }
+        let Some(project_path) = project_cwd(&project_dir) else { continue };
+        let project_name = folder_name(&project_path);
 
         for jsonl in fs::read_dir(&project_dir).ok().into_iter().flatten().flatten() {
             let p = jsonl.path();
@@ -843,9 +825,8 @@ fn decode_base64(s: &str) -> Vec<u8> {
 
 const MAX_DROPPED_FILE_BYTES: usize = 25 * 1024 * 1024; // ponytail: flat cap, revisit if legit >25MB drops show up
 
-// Ctrl+V with an image on the clipboard, or a file dragged in from Explorer — WebView2 (unlike
-// a native app) never gives us a real filesystem path for either one, so we save the bytes to
-// a real temp file and hand back that path instead, since shells/CLIs take a path, not raw bytes.
+// Ctrl+V with an image on the clipboard: there is no file behind it, so we save the bytes to a
+// temp file and hand back that path, since shells/CLIs take a path, not raw bytes.
 // Bytes travel as base64 (not a JSON number array) to keep the IPC payload small.
 #[tauri::command]
 fn save_dropped_file(bytes_base64: String, name: String) -> Result<String, String> {
@@ -2089,7 +2070,7 @@ fn spawn_terminal(state: State<'_, AppState>, id: String, session_id: Option<Str
     } else { cwd };
     cmd.cwd(&effective_cwd);
 
-    let _child = pair.slave.spawn_command(cmd).map_err(|e| format!("Failed to spawn command: {}", e))?;
+    let child = pair.slave.spawn_command(cmd).map_err(|e| format!("Failed to spawn command: {}", e))?;
     drop(pair.slave);
 
     let reader = pair.master.try_clone_reader().map_err(|e| format!("Failed to clone reader: {}", e))?;
@@ -2161,7 +2142,7 @@ fn spawn_terminal(state: State<'_, AppState>, id: String, session_id: Option<Str
         }
     });
 
-    state.terminals.lock().unwrap().insert(id, TerminalHandle { writer: Box::new(writer), master: pair.master });
+    state.terminals.lock().unwrap().insert(id, TerminalHandle { writer: Box::new(writer), master: pair.master, pid: child.process_id() });
     Ok(())
 }
 
@@ -2189,6 +2170,21 @@ fn close_terminal(state: State<'_, AppState>, id: String) -> Result<(), String> 
     let mut terminals = state.terminals.lock().unwrap();
     terminals.remove(&id);
     Ok(())
+}
+
+// Live agent state per terminal id. Terminals without a readable agent have no entry.
+#[tauri::command]
+async fn get_live_agents(state: State<'_, AppState>) -> Result<HashMap<String, live::LiveAgent>, String> {
+    let roots: Vec<(String, u32)> = state.terminals.lock().unwrap().iter()
+        .filter_map(|(id, t)| Some((id.clone(), t.pid?))).collect();
+    let (Some(home), Some(projects)) = (dirs::home_dir(), get_claude_projects_dir()) else { return Ok(HashMap::new()) };
+    let sessions = live::read_live_sessions(&home.join(".claude").join("sessions"));
+    if roots.is_empty() || sessions.is_empty() { return Ok(HashMap::new()); }
+    let parents = live::process_parents();
+    Ok(roots.into_iter().filter_map(|(id, pid)| {
+        let session = live::session_under(pid, &parents, &sessions)?;
+        Some((id, live::live_agent(session, &projects)))
+    }).collect())
 }
 
 // ── xshell-stats integration ──────────────────────────────────────────
@@ -3349,7 +3345,63 @@ pub fn run() {
                 .build()?;
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![list_claude_projects, get_sessions, get_all_recent_sessions, get_session_messages, read_image_base64, save_dropped_file, read_text_file, reveal_in_explorer, list_dir, search_dir, open_url, get_username, get_home_dir, get_project_skills, get_project_memories, get_git_status, get_git_log, git_diff, git_stage, git_unstage, git_discard, list_git_branches, git_checkout, list_project_session_ids, detect_session_branch, probe_statusline_setup, get_global_rate_limits, detect_agent_binary, list_codex_projects, list_cursor_projects, list_opencode_projects, list_antigravity_projects, get_codex_context, get_cursor_context, get_opencode_context, get_antigravity_context, get_claude_cost_summary, get_codex_usage, spawn_terminal, write_terminal, resize_terminal, close_terminal])
+        .invoke_handler(tauri::generate_handler![list_claude_projects, get_sessions, get_all_recent_sessions, get_session_messages, read_image_base64, save_dropped_file, read_text_file, reveal_in_explorer, list_dir, search_dir, open_url, get_username, get_home_dir, get_project_skills, get_project_memories, get_git_status, get_git_log, git_diff, git_stage, git_unstage, git_discard, list_git_branches, git_checkout, list_project_session_ids, detect_session_branch, probe_statusline_setup, get_global_rate_limits, detect_agent_binary, list_codex_projects, list_cursor_projects, list_opencode_projects, list_antigravity_projects, get_codex_context, get_cursor_context, get_opencode_context, get_antigravity_context, get_claude_cost_summary, get_codex_usage, spawn_terminal, write_terminal, resize_terminal, close_terminal, get_live_agents])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn project_dir(cwd: &str, transcripts: &[(&str, &str)]) -> tempfile::TempDir {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join(encode_project_name(cwd));
+        fs::create_dir(&dir).unwrap();
+        for (name, content) in transcripts { fs::write(dir.join(name), content).unwrap(); }
+        root
+    }
+
+    #[test]
+    fn project_path_comes_from_the_cwd_that_matches_the_directory() {
+        // The first transcript was started in a subfolder and moved here with /cd.
+        let root = project_dir("/home/me/app", &[
+            ("a.jsonl", "{\"cwd\":\"/home/me/app/sub\"}\n{\"cwd\":\"/home/me/app\"}\n"),
+            ("b.jsonl", "{\"cwd\":\"/home/me/app\"}\n"),
+        ]);
+        assert_eq!(project_cwd(&root.path().join("-home-me-app")).as_deref(), Some("/home/me/app"));
+    }
+
+    #[test]
+    fn project_path_is_found_late_in_a_moved_transcript() {
+        let content = "{\"cwd\":\"/old\"}\n".repeat(200) + "{\"cwd\":\"/new/place\"}\n{\"type\":\"x\"}\n";
+        let root = project_dir("/new/place", &[("a.jsonl", &content)]);
+        assert_eq!(project_cwd(&root.path().join("-new-place")).as_deref(), Some("/new/place"));
+    }
+
+    #[test]
+    fn project_path_falls_back_to_any_recorded_cwd() {
+        let root = project_dir("/x", &[("a.jsonl", "{\"cwd\":\"/elsewhere\"}\n")]);
+        assert_eq!(project_cwd(&root.path().join("-x")).as_deref(), Some("/elsewhere"));
+    }
+
+    #[test]
+    fn typed_prompts_count_as_messages() {
+        assert_eq!(user_prompt_text(&json!({"message": {"content": "hi"}})).as_deref(), Some("hi"));
+        assert_eq!(user_prompt_text(&json!({"message": {"content": [{"type": "image"}]}})).as_deref(), Some(""));
+        assert_eq!(user_prompt_text(&json!({"message": {"content": [{"type": "tool_result"}]}})), None);
+    }
+
+    #[test]
+    fn claude_generated_user_lines_are_not_messages() {
+        for line in [
+            json!({"isMeta": true, "message": {"content": "caveat"}}),
+            json!({"isCompactSummary": true, "message": {"content": "summary"}}),
+            json!({"message": {"content": "<local-command-stdout>ok</local-command-stdout>"}}),
+            json!({"message": {"content": [{"type": "text", "text": "<task-notification>done</task-notification>"}]}}),
+        ] {
+            assert_eq!(user_prompt_text(&line), None, "{line}");
+        }
+    }
 }

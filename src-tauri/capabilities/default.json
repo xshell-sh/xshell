@@ -16,6 +16,7 @@
     "core:window:allow-start-dragging",
     "core:window:allow-is-maximized",
     "core:window:allow-set-always-on-top",
+    "core:window:allow-request-user-attention",
     "updater:default",
     "process:default"
   ]

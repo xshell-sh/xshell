@@ -324,6 +324,13 @@ input, textarea, [contenteditable="true"], .xterm, .xterm *, .selectable { user-
 /* opencode's mark is monochrome like Codex's — a slightly weaker neutral plume keeps the two apart without inventing a brand color. */
 .tab-agent-opencode::after { background: radial-gradient(45% 160% at 100% 50%, color-mix(in oklab, var(--text-primary) 9%, transparent), transparent 65%); }
 .tab-agent-antigravity::after { background: radial-gradient(45% 160% at 100% 50%, rgba(66, 133, 244, 0.17), transparent 65%); }
+.tab-status { flex: none; width: 7px; height: 7px; margin-left: auto; border-radius: 50%; transition: opacity 0.1s; }
+.tab-item:hover .tab-status { opacity: 0; } /* makes room for the close button */
+.tab-status-working { background: var(--text-muted); animation: tabStatusPulse 1.4s ease-in-out infinite; }
+.tab-status-waiting { background: #e0af68; box-shadow: 0 0 0 3px rgba(224, 175, 104, 0.25); }
+.tab-status-done { background: #4a9968; }
+@keyframes tabStatusPulse { 50% { opacity: 0.3; } }
+@media (prefers-reduced-motion: reduce) { .tab-status-working { animation: none; } }
 .tab-item-close:hover { opacity: 1 !important; background: var(--bg-active); color: var(--text-primary); }
 
 /* Small thin tooltip for tabs */
@@ -650,7 +657,8 @@ input, textarea, [contenteditable="true"], .xterm, .xterm *, .selectable { user-
 .terminal-body { flex: 1; display: flex; flex-direction: row; overflow: hidden; min-height: 0; }
 .terminal-container { flex: 1; padding: 4px; background: var(--bg-surface); overflow: hidden; min-width: 0; position: relative; }
 .terminal-container .xterm { height: 100%; }
-.terminal-container .xterm-viewport { overflow-y: auto !important; }
+/* xterm paints rows in its own scroll element; this one only shows below the last row. */
+.terminal-container .xterm .xterm-viewport { overflow-y: auto; background-color: transparent; }
 
 /* Loading overlay shown over the terminal until the PTY's first byte arrives — masks
    the blank xterm during Node.js boot + claude TUI first paint. The background inherits

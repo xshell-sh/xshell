@@ -2,13 +2,17 @@ import { useEffect, useRef, useState, useCallback, useLayoutEffect, useMemo } fr
 import hljs from "highlight.js/lib/common";
 import { invoke, Channel } from "@tauri-apps/api/core";
 import { load } from "@tauri-apps/plugin-store";
-import { Terminal } from "@xterm/xterm";
+import type { Terminal } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import { WebLinksAddon } from "@xterm/addon-web-links";
 import { WebglAddon } from "@xterm/addon-webgl";
 import { Unicode11Addon } from "@xterm/addon-unicode11";
 import { GitBranch, ArrowUp, ArrowDown, RefreshCw, ChevronRight, ChevronDown, Plus, Minus, History, GitFork, Pencil, X as XIcon, Check, Search, AlertTriangle, Cloud, FolderTree, FileDiff, RotateCcw } from "lucide-react";
-import { FileExplorerPanel, DRAG_PATH_MIME } from "./FileExplorerPanel";
+import { FileExplorerPanel } from "./FileExplorerPanel";
+import { createTerminal, onAttention as listenForAttention, openLinkOnModifier } from "../lib/createTerminal";
+import { keyAction } from "../lib/terminalKeys";
+import { formatPaths } from "../lib/terminalPaths";
+import { DROP_PATHS_EVENT } from "../lib/pathDrag";
 import { fileIconUrl, plainFolderIconUrl } from "../lib/fileIcons";
 import "@xterm/xterm/css/xterm.css";
 import { detectMonoFontFamily, ensureMonoFontsLoaded } from "../lib/fonts";
@@ -161,6 +165,8 @@ interface TerminalTabProps {
   // want the cost figure visible in screen-shares.
   showTerminalHeaderStats: boolean;
   onBranchSwitch: (tabId: string, newSessionId: string, newTitle: string) => void;
+  // The program in this terminal rang the bell or sent a notification.
+  onAttention: (tabId: string) => void;
 }
 
 // Compact USD formatter for the header strip — keeps the value tight on narrow terminals
@@ -200,13 +206,16 @@ const DEFAULT_PANEL = 280;
 // panel is dragged to its widest, so it can cover almost the whole terminal but stay grabbable.
 const PANEL_EDGE_RESERVE = 76;
 
-export function TerminalTab({ tab, isActive, gitLazyPolling, gitChangesTree, fileExplorerOnStart, terminalBgColor, defaultFontSize, defaultShellId, fullscreenRendering, forceSyncOutput, webglRendering, terminalFontWeight, eagerInit, theme, projectEncodedName, showTerminalHeaderStats, onBranchSwitch }: TerminalTabProps) {
+export function TerminalTab({ tab, isActive, gitLazyPolling, gitChangesTree, fileExplorerOnStart, terminalBgColor, defaultFontSize, defaultShellId, fullscreenRendering, forceSyncOutput, webglRendering, terminalFontWeight, eagerInit, theme, projectEncodedName, showTerminalHeaderStats, onBranchSwitch, onAttention }: TerminalTabProps) {
   const containerRef = useRef<HTMLDivElement>(null);
   const terminalRef = useRef<Terminal | null>(null);
   const fitAddonRef = useRef<FitAddon | null>(null);
   const webglAddonRef = useRef<WebglAddon | null>(null);
   const [_error, setError] = useState<string | null>(null);
   const tabRef = useRef(tab);
+  tabRef.current = tab;
+  const onAttentionRef = useRef(onAttention);
+  onAttentionRef.current = onAttention;
   // Loading state: true from spawn until the PTY emits its first byte. That window covers
   // Node.js boot + claude TUI first paint — the "blank screen" the user sees before claude
   // is ready. Universal: works for fresh, --resume, and raw shells.
@@ -319,7 +328,9 @@ export function TerminalTab({ tab, isActive, gitLazyPolling, gitChangesTree, fil
     // what squeezed/misaligned the Claude Code logo and status-line glyphs — Consolas lacks the
     // special glyphs and 1.3 stretched every cell 30% taller. No lineHeight here == xterm's
     // default 1.0, so block/pixel art lands on a correct cell aspect ratio.
-    const term = new Terminal({
+    // window.open() is a no-op in the webview, so links go through the backend to the OS browser.
+    const openUrl = (url: string) => { invoke("open_url", { url }).catch(() => {}); };
+    const term = createTerminal({
       theme: paletteFor(theme, terminalBgColor),
       fontFamily: detectMonoFontFamily(),
       fontWeight: terminalFontWeight,
@@ -331,21 +342,12 @@ export function TerminalTab({ tab, isActive, gitLazyPolling, gitChangesTree, fil
       scrollback: 10000,
       allowProposedApi: true,
       minimumContrastRatio: 1,
-    });
+    }, openUrl);
+    listenForAttention(term, () => onAttentionRef.current(tabRef.current.id));
 
     const fitAddon = new FitAddon();
     term.loadAddon(fitAddon);
-    // Ctrl+click (Cmd+click on macOS) to open links — matches Windows Terminal/VS Code/iTerm.
-    // The addon's default handler opens on any click, which fights click-drag selection over
-    // a URL (e.g. selecting one to copy it would launch a browser instead).
-    term.loadAddon(new WebLinksAddon((ev, uri) => {
-      if (!ev.ctrlKey && !ev.metaKey) return;
-      ev.preventDefault();
-      // window.open() is blocked/no-ops in the Tauri WebView2 host — every other external
-      // link in the app (SettingsView, UpdateDialog) goes through this Rust-side command
-      // instead, which shells out to the OS's default browser.
-      invoke("open_url", { url: uri }).catch(() => {});
-    }));
+    term.loadAddon(new WebLinksAddon(openLinkOnModifier(openUrl)));
 
     // Unicode 11 width tables. xterm defaults to Unicode v6, which gets the cell width of
     // emoji and many wide chars wrong (status-line icons like 📁, box drawing, CJK) — so text
@@ -388,9 +390,18 @@ export function TerminalTab({ tab, isActive, gitLazyPolling, gitChangesTree, fil
       } catch (_) { /* WebGL unavailable — DOM renderer takes over automatically */ }
     }
 
-    // Ctrl+V / right-click paste: if the clipboard holds an image (e.g. a screenshot, which
-    // Windows auto-copies on capture), save it to a real file and type its path instead of
-    // raw bytes — shells/CLIs take a file path, not an image blob. Falls back to plain text.
+    const insertPaths = (paths: string[]) => {
+      const isAgent = (tabRef.current.shellMode || "claude") === "claude";
+      const text = formatPaths(paths, { isAgent, shellId: tabRef.current.shellId });
+      // paste() rather than typing: agents turn a pasted image path into an attachment.
+      if (text) term.paste(text);
+      term.focus();
+    };
+    const onDropPaths = (e: Event) => insertPaths((e as CustomEvent<string[]>).detail);
+    containerRef.current.addEventListener(DROP_PATHS_EVENT, onDropPaths);
+
+    // Ctrl+V / right-click paste: a clipboard image (e.g. a screenshot) has no file, so save it to
+    // one and insert its path. Falls back to plain text.
     const pasteFromClipboard = async () => {
       try {
         const items = await navigator.clipboard.read();
@@ -401,7 +412,7 @@ export function TerminalTab({ tab, isActive, gitLazyPolling, gitChangesTree, fil
           if (blob.size > MAX_DROPPED_FILE_BYTES) throw new Error("clipboard image too large");
           const ext = imgType.split("/")[1] || "png";
           const path = await invoke<string>("save_dropped_file", { bytesBase64: await blobToBase64(blob), name: `clipboard.${ext}` });
-          invoke("write_terminal", { id: tabRef.current.id, data: /\s/.test(path) ? `"${path}" ` : `${path} ` }).catch(() => {});
+          insertPaths([path]);
           return;
         }
       } catch (_) { /* clipboard.read() unsupported/denied, no image item, or too large — fall back to text */ }
@@ -412,28 +423,19 @@ export function TerminalTab({ tab, isActive, gitLazyPolling, gitChangesTree, fil
       if (text) term.paste(text);
     };
 
-    // Intercept Ctrl+= / Ctrl++ / Ctrl+- / Ctrl+0 for zoom, and Ctrl+V for paste
-    // (Windows Terminal convention — the terminal would otherwise swallow Ctrl+V as ^V).
     term.attachCustomKeyEventHandler((ev) => {
-      if (!ev.ctrlKey || ev.type !== "keydown") return true;
-      if (ev.key === "+" || ev.key === "=") { applyFontSize(fontSizeRef.current + 1); ev.preventDefault(); return false; }
-      if (ev.key === "-" || ev.key === "_") { applyFontSize(fontSizeRef.current - 1); ev.preventDefault(); return false; }
-      if (ev.key === "0") { applyFontSize(defaultFontSizeRef.current); ev.preventDefault(); return false; }
-      // Ctrl+V (but not Ctrl+Shift+V — that stays for xterm's default / bracketed escape).
-      if (!ev.shiftKey && !ev.altKey && ev.key.toLowerCase() === "v") {
-        ev.preventDefault();
-        pasteFromClipboard();
-        return false;
+      const isAgent = (tabRef.current.shellMode || "claude") === "claude";
+      const action = keyAction(ev, { isAgent, shellId: tabRef.current.shellId, hasSelection: term.hasSelection() });
+      if (!action) return true;
+      ev.preventDefault();
+      switch (action.type) {
+        case "zoom": applyFontSize(fontSizeRef.current + action.delta); break;
+        case "zoomReset": applyFontSize(defaultFontSizeRef.current); break;
+        case "paste": pasteFromClipboard(); break;
+        case "copy": navigator.clipboard.writeText(term.getSelection()).catch(() => {}); break;
+        case "send": term.input(action.data); break;
       }
-      // Ctrl+C: copy the current selection, like every other terminal emulator. Only fall
-      // through to the interrupt signal (^C) when nothing is selected — otherwise xterm's
-      // default always sends ^C and copying a selected output is impossible.
-      if (!ev.shiftKey && !ev.altKey && ev.key.toLowerCase() === "c" && term.hasSelection()) {
-        ev.preventDefault();
-        navigator.clipboard.writeText(term.getSelection()).catch(() => {});
-        return false;
-      }
-      return true;
+      return false;
     });
 
     // Ctrl+wheel zoom — natural in editors/terminals.
@@ -594,6 +596,7 @@ export function TerminalTab({ tab, isActive, gitLazyPolling, gitChangesTree, fil
       intersectionObserver.disconnect();
       containerEl?.removeEventListener("contextmenu", onContextMenu);
       containerEl?.removeEventListener("wheel", onWheel);
+      containerEl?.removeEventListener(DROP_PATHS_EVENT, onDropPaths);
       if ((term as any)._cleanup) (term as any)._cleanup();
       // Dispose the WebGL addon explicitly before the terminal — its docs note that an
       // explicit dispose() is required to free the GL resources cleanly. term.dispose()
@@ -798,12 +801,7 @@ export function TerminalTab({ tab, isActive, gitLazyPolling, gitChangesTree, fil
       // Always auto-follow. Add to known first so we don't re-detect on the next tick
       // (the new jsonl keeps getting writes from the PTY — it's pre-existing now).
       knownSessionIdsRef.current.add(info.new_session_id);
-      const oldTitle = tab.title || "previous session";
       onBranchSwitch(tab.id, info.new_session_id, info.title);
-      // Show the confirmation banner. Auto-dismiss after ~6s so it doesn't linger.
-      if (branchNoticeTimerRef.current) window.clearTimeout(branchNoticeTimerRef.current);
-      setBranchNotice({ oldTitle, newTitle: info.title });
-      branchNoticeTimerRef.current = window.setTimeout(() => setBranchNotice(null), 6000);
     } catch (_) {}
   }, [tab.projectPath, tab.sessionId, tab.shellMode, tab.id, tab.title, onBranchSwitch]);
 
@@ -843,7 +841,14 @@ export function TerminalTab({ tab, isActive, gitLazyPolling, gitChangesTree, fil
     lastTitleRef.current = tab.title;
     lastSessionIdRef.current = tab.sessionId;
     if (!prevTitle || prevTitle === tab.title) return;
-    if (prevSessionId !== tab.sessionId) return; // /branch handles its own banner
+    if (prevSessionId !== tab.sessionId) {
+      // /branch, /clear or /resume. A tab that had no session yet is just being linked.
+      if (!prevSessionId) return;
+      if (branchNoticeTimerRef.current) window.clearTimeout(branchNoticeTimerRef.current);
+      setBranchNotice({ oldTitle: prevTitle, newTitle: tab.title });
+      branchNoticeTimerRef.current = window.setTimeout(() => setBranchNotice(null), 6000);
+      return;
+    }
     if (!tab.sessionId) return;
     if (renameNoticeTimerRef.current) window.clearTimeout(renameNoticeTimerRef.current);
     setRenameNotice({ oldTitle: prevTitle, newTitle: tab.title });
@@ -1033,7 +1038,7 @@ export function TerminalTab({ tab, isActive, gitLazyPolling, gitChangesTree, fil
         <div className="branch-banner">
           <GitFork size={13} className="branch-banner-icon" />
           <span className="branch-banner-text">
-            <span className="branch-banner-lead">Branch detected — switched from</span>
+            <span className="branch-banner-lead">Session changed — switched from</span>
             <span className="branch-banner-title">{branchNotice.oldTitle}</span>
             <span className="branch-banner-lead">to</span>
             <span className="branch-banner-title">{branchNotice.newTitle}</span>
@@ -1058,33 +1063,6 @@ export function TerminalTab({ tab, isActive, gitLazyPolling, gitChangesTree, fil
           className="terminal-container"
           ref={containerRef}
           style={{ background: paletteFor(theme, terminalBgColor).background }}
-          onDragOver={(e) => { if (e.dataTransfer.types.includes(DRAG_PATH_MIME) || e.dataTransfer.types.includes("Files")) { e.preventDefault(); e.dataTransfer.dropEffect = "copy"; } }}
-          onDrop={(e) => {
-            e.preventDefault();
-            // Quote paths with spaces (common on Windows); trailing space lets the user keep typing.
-            const quote = (p: string) => (/\s/.test(p) ? `"${p}"` : p);
-            if (e.dataTransfer.files.length > 0) {
-              // OS file drop (e.g. an image dragged in from Explorer). WebView2 doesn't expose a
-              // real filesystem path on dropped File objects (that's an Electron-only patch, not
-              // a web standard), so we save the bytes to a real temp file and paste that path —
-              // same trick as the clipboard-image paste above. Only images: for any other file
-              // type this would silently paste the path of a *copy*, and an agent editing that
-              // copy would never touch the file the user actually meant to hand it.
-              const images = Array.from(e.dataTransfer.files).filter((f) => f.type.startsWith("image/") && f.size <= MAX_DROPPED_FILE_BYTES);
-              if (images.length === 0) return;
-              Promise.all(images.map(async (f) => {
-                return invoke<string>("save_dropped_file", { bytesBase64: await blobToBase64(f), name: f.name });
-              })).then((paths) => {
-                invoke("write_terminal", { id: tab.id, data: paths.map(quote).join(" ") + " " }).catch(() => {});
-                terminalRef.current?.focus();
-              }).catch(() => {});
-              return;
-            }
-            const p = e.dataTransfer.getData(DRAG_PATH_MIME) || e.dataTransfer.getData("text/plain");
-            if (!p) return;
-            invoke("write_terminal", { id: tab.id, data: `${quote(p)} ` }).catch(() => {});
-            terminalRef.current?.focus();
-          }}
         >
           {isInitializing && (
             <div className="terminal-loading-overlay">
@@ -1157,7 +1135,7 @@ export function TerminalTab({ tab, isActive, gitLazyPolling, gitChangesTree, fil
           <>
             <div className="terminal-splitter" style={{ display: showFilePanel ? undefined : "none" }} onPointerDown={onSplitterDown} onMouseEnter={(e) => showTt("Drag to resize", e.currentTarget)} onMouseLeave={hideTt} />
             <div className="terminal-side-panel" style={{ width: gitPanelWidth, display: showFilePanel ? undefined : "none" }}>
-              <FileExplorerPanel rootPath={tab.projectPath} terminalId={tab.id} visible={showFilePanel} showTt={showTt} hideTt={hideTt} />
+              <FileExplorerPanel rootPath={tab.projectPath} onInsertPath={(path) => containerRef.current?.dispatchEvent(new CustomEvent(DROP_PATHS_EVENT, { detail: [path] }))} visible={showFilePanel} showTt={showTt} hideTt={hideTt} />
             </div>
           </>
         )}
